@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"log/syslog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,7 +23,8 @@ const (
 	TLSCaFile      = "tls/ca.crt"
 
 	// **MUST BE CHANGED**
-	ServerURL = "https://cert-server.example.com:8443"
+	// ServerURL = "https://cert-server.example.com:8443"
+	ServerURL = "https://acme-dl.si.uvsq.fr:8443"
 )
 
 var syslogger *log.Logger
@@ -46,7 +46,7 @@ type ServerResponse struct {
 func init() {
 	var err error
 	// Setup Syslog logging with daemon facility and info priority
-	syslogger, err = syslog.NewLogger(syslog.LOG_INFO|syslog.LOG_DAEMON, log.LstdFlags)
+	syslogger, err = initSyslog()
 	if err != nil {
 		log.Fatalf("Failed to initialize syslog: %v", err)
 	}
@@ -113,6 +113,7 @@ func getTLSClient() (*http.Client, error) {
 
 	// Load CA cert
 	caCertPool := x509.NewCertPool()
+	// replace with ioutil.ReadFile for Go versions < 1.16
 	caCert, err := os.ReadFile(TLSCaFile)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read CA file: %w", err)
@@ -145,6 +146,7 @@ func downloadAndSaveFile(client *http.Client, domain, fileName, localPath string
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		// replace with ioutil.ReadAll for Go versions < 1.16
 		bodyBytes, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("failed to download %s, server returned status %d: %s", fileName, resp.StatusCode, string(bodyBytes))
 	}
@@ -178,6 +180,8 @@ func downloadAndSaveFile(client *http.Client, domain, fileName, localPath string
 }
 
 func main() {
+	var ErrorCount int
+
 	if len(os.Args) != 2 {
 		syslogger.Fatalf("Client error: Usage: %s <domain_name>", os.Args[0])
 	}
@@ -210,6 +214,7 @@ func main() {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
+		// replace with ioutil.ReadAll for Go versions < 1.16
 		bodyBytes, _ := io.ReadAll(resp.Body)
 		syslogger.Fatalf("Client error: Server returned non-OK status %d: %s", resp.StatusCode, string(bodyBytes))
 	}
@@ -217,6 +222,7 @@ func main() {
 	var serverResponse ServerResponse
 	if err := json.NewDecoder(resp.Body).Decode(&serverResponse); err != nil {
 		syslogger.Fatalf("Client error: Failed to decode server response: %v", err)
+		ErrorCount++
 	}
 
 	syslogger.Printf("Server response: %s", serverResponse.Message)
@@ -234,11 +240,16 @@ func main() {
 			if err := downloadAndSaveFile(client, domain, fileName, localFilePath); err != nil {
 				// Log the error and stop the update process for this domain
 				syslogger.Fatalf("Client error: Failed to download and save %s: %v", fileName, err)
+				ErrorCount++
+
 			}
 		}
 
 		syslogger.Printf("SUCCESS: All certificates for %s updated successfully.", domain)
 	} else {
 		syslogger.Printf("Skipping update for %s. Certificates are current.", domain)
+	}
+	if ErrorCount > 0 {
+		fmt.Printf("Completed with %d errors. Check syslog for details.\n", ErrorCount)
 	}
 }
