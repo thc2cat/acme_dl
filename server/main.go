@@ -204,15 +204,15 @@ func main() {
 		MinVersion: tls.VersionTLS12,
 	}
 
+	myMux := http.NewServeMux()
+	myMux.HandleFunc("/", mySecureHandler)
+	myMux.HandleFunc("/api/check", compareHashesHandler)
+	myMux.HandleFunc("/download/", downloadCertHandler) // Use /download/<domain>/<filename>
 	server := &http.Server{
 		Addr:      ":" + Port,
-		Handler:   http.HandlerFunc(mySecureHandler),
+		Handler:   myMux,
 		TLSConfig: tlsConfig,
 	}
-
-	// Register Handlers
-	http.HandleFunc("/api/check", compareHashesHandler)
-	http.HandleFunc("/download/", downloadCertHandler) // Use /download/<domain>/<filename>
 
 	syslogger.Printf("Server starting on port %s with mTLS enforced...", Port)
 
