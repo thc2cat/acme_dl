@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"log/syslog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -36,15 +35,15 @@ type CertificateHashes struct {
 
 // ServerResponse is used for the /api/check response.
 type ServerResponse struct {
-	UpdateRequired bool                 `json:"update_required"`
-	Message        string               `json:"message"`
+	UpdateRequired bool               `json:"update_required"`
+	Message        string             `json:"message"`
 	ServerHashes   *CertificateHashes `json:"server_hashes,omitempty"`
 }
 
 func init() {
 	var err error
 	// Setup Syslog logging with daemon facility and info priority
-	syslogger, err = syslog.NewLogger(syslog.LOG_INFO|syslog.LOG_DAEMON, log.LstdFlags)
+	syslogger, err = initSyslog()
 	if err != nil {
 		log.Fatalf("Failed to initialize syslog: %v", err)
 	}
@@ -77,7 +76,7 @@ func getDomainPath(domain string) string {
 // getCertbotHashes calculates and returns the hashes of the server's Certbot files for a given domain.
 func getCertbotHashes(domain string) (*CertificateHashes, error) {
 	domainPath := getDomainPath(domain)
-	
+
 	fullchainPath := filepath.Join(domainPath, "fullchain.pem")
 	privkeyPath := filepath.Join(domainPath, "privkey.pem")
 	chainPath := filepath.Join(domainPath, "chain.pem")
@@ -113,7 +112,7 @@ func compareHashesHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var clientData struct {
-		Domain string `json:"domain"`
+		Domain       string            `json:"domain"`
 		ClientHashes CertificateHashes `json:"hashes"`
 	}
 
@@ -124,7 +123,7 @@ func compareHashesHandler(w http.ResponseWriter, r *http.Request) {
 	}
 
 	domain := clientData.Domain
-	
+
 	serverHashes, err := getCertbotHashes(domain)
 	if err != nil {
 		http.Error(w, "Server error: Could not retrieve server hashes", http.StatusInternalServerError)
@@ -141,9 +140,9 @@ func compareHashesHandler(w http.ResponseWriter, r *http.Request) {
 		clientData.ClientHashes.ChainHash != serverHashes.ChainHash {
 		updateRequired = true
 		message = "Update required: Certificate hashes differ."
-		syslogger.Printf("Update required for %s. Client/Server hashes differ.", domain)
+		syslogger.Printf("Update required by %s for %s. Client/Server hashes differ.", r.RemoteAddr, domain)
 	} else {
-		syslogger.Printf("No update required for %s. Hashes match.", domain)
+		syslogger.Printf("Request from %s. No update required for %s. Hashes match.", r.RemoteAddr, domain)
 	}
 
 	response := ServerResponse{
@@ -175,15 +174,15 @@ func downloadCertHandler(w http.ResponseWriter, r *http.Request) {
 	// Basic validation of filename
 	if fileName != "fullchain.pem" && fileName != "privkey.pem" && fileName != "chain.pem" {
 		http.Error(w, "Invalid file requested", http.StatusBadRequest)
-		syslogger.Printf("Client error: Invalid file name requested: %s for domain %s", fileName, domain)
+		syslogger.Printf("Client error for %s : Invalid file name requested: %s for domain %s", r.RemoteAddr, fileName, domain)
 		return
 	}
-	
+
 	filePath := filepath.Join(getDomainPath(domain), fileName)
 
 	// Use http.ServeFile for atomic serving
 	http.ServeFile(w, r, filePath)
-	syslogger.Printf("File served: %s for domain %s", fileName, domain)
+	syslogger.Printf("File served: %s for domain %s via client %s", fileName, domain, r.RemoteAddr)
 }
 
 // main configures mTLS and starts the server.
@@ -200,25 +199,67 @@ func main() {
 
 	// 2. Configure TLS with ClientAuth
 	tlsConfig := &tls.Config{
-		ClientAuth:   tls.RequireAndVerifyClientCert, // Enforce mTLS
-		ClientCAs:    caCertPool,
-		MinVersion:   tls.VersionTLS12,
+		ClientAuth: tls.RequireAndVerifyClientCert, // Enforce mTLS
+		ClientCAs:  caCertPool,
+		MinVersion: tls.VersionTLS12,
 	}
 
 	server := &http.Server{
 		Addr:      ":" + Port,
+		Handler:   http.HandlerFunc(mySecureHandler),
 		TLSConfig: tlsConfig,
 	}
-	
+
 	// Register Handlers
 	http.HandleFunc("/api/check", compareHashesHandler)
 	http.HandleFunc("/download/", downloadCertHandler) // Use /download/<domain>/<filename>
 
 	syslogger.Printf("Server starting on port %s with mTLS enforced...", Port)
-	
+
 	// Start the TLS server
 	err = server.ListenAndServeTLS(TLSCertFile, TLSKeyFile)
 	if err != nil {
 		syslogger.Fatalf("Server error: ListenAndServeTLS failed: %v", err)
 	}
+}
+
+// mySecureHandler est un handler qui nécessite une connexion TLS mutuelle.
+func mySecureHandler(w http.ResponseWriter, r *http.Request) {
+	// Vérification essentielle : r.TLS sera nil si la connexion n'est pas TLS (HTTPS)
+	if r.TLS == nil {
+		http.Error(w, "Connexion non-TLS détectée.", http.StatusBadRequest)
+		return
+	}
+
+	// r.TLS.PeerCertificates est une tranche de certificats.
+	// Le premier élément (index 0) est le certificat du client final.
+	certs := r.TLS.PeerCertificates
+
+	if len(certs) == 0 {
+		// Ce cas ne devrait théoriquement pas se produire avec ClientAuth: RequireAndVerifyClientCert
+		// car la poignée de main TLS échouerait avant d'atteindre le handler.
+		syslogger.Printf("Erreur: Aucun certificat client trouvé.")
+		http.Error(w, "Certificat client manquant.", http.StatusUnauthorized)
+		return
+	}
+
+	// 1. EXTRACTION DU CERTIFICAT CLIENT
+	clientCert := certs[0]
+
+	// 2. EXTRACTION DES INFORMATIONS DU CERTIFICAT
+	// Nom Commun (Common Name - CN)
+	commonName := clientCert.Subject.CommonName
+
+	// Sujets Alternatifs (Subject Alternative Name - SANs)
+	// Souvent utilisé à la place du CN, surtout pour les machines.
+	dnsNames := clientCert.DNSNames
+
+	// 3. LOGGING
+	syslogger.Printf("CONNEXION mTLS | CN: %s | SANs: %v | Source IP: %s",
+		commonName,
+		dnsNames,
+		r.RemoteAddr,
+	)
+
+	fmt.Fprintf(w, "Authentification mTLS réussie. Bienvenue, %s!", commonName)
 }
