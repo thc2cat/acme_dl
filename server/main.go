@@ -22,6 +22,8 @@ const (
 	TLSKeyFile     = "tls/server.key"
 	TLSCaFile      = "tls/ca.crt"
 	Port           = "8443"
+
+	Version = "acmd_dl_server v0.23"
 )
 
 var syslogger *log.Logger
@@ -105,6 +107,7 @@ func getCertbotHashes(domain string) (*CertificateHashes, error) {
 
 // compareHashesHandler handles the client's request to check for updates.
 func compareHashesHandler(w http.ResponseWriter, r *http.Request) {
+
 	if r.Method != http.MethodPost {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		syslogger.Printf("Client error: Invalid method %s on /api/check", r.Method)
@@ -135,14 +138,19 @@ func compareHashesHandler(w http.ResponseWriter, r *http.Request) {
 	updateRequired := false
 	message := "Certificates are up to date."
 
+	// Note: r.RemoteAddr includes port, so we may want to strip that if only IP is needed.
+	// For logging purposes, we can keep it as is.
+	sourceIP := strings.Split(r.RemoteAddr, ":")[0]
+	// 3. LOGGING
+
 	if clientData.ClientHashes.FullchainHash != serverHashes.FullchainHash ||
 		clientData.ClientHashes.PrivkeyHash != serverHashes.PrivkeyHash ||
 		clientData.ClientHashes.ChainHash != serverHashes.ChainHash {
 		updateRequired = true
 		message = "Update required: Certificate hashes differ."
-		syslogger.Printf("Update required by %s for %s. Client/Server hashes differ.", r.RemoteAddr, domain)
+		syslogger.Printf("Update required by %s (%s) for %s. Client/Server hashes differ.", sourceIP, getCN(w, r), domain)
 	} else {
-		syslogger.Printf("Request from %s. No update required for %s. Hashes match.", r.RemoteAddr, domain)
+		syslogger.Printf("Request from %s (%s). No update required for %s. Hashes match.", sourceIP, getCN(w, r), domain)
 	}
 
 	response := ServerResponse{
@@ -171,10 +179,12 @@ func downloadCertHandler(w http.ResponseWriter, r *http.Request) {
 	domain := pathSegments[2]
 	fileName := pathSegments[3]
 
+	sourceIP := strings.Split(r.RemoteAddr, ":")[0]
+
 	// Basic validation of filename
 	if fileName != "fullchain.pem" && fileName != "privkey.pem" && fileName != "chain.pem" {
 		http.Error(w, "Invalid file requested", http.StatusBadRequest)
-		syslogger.Printf("Client error for %s : Invalid file name requested: %s for domain %s", r.RemoteAddr, fileName, domain)
+		syslogger.Printf("Client error for %s : Invalid file name requested: %s for domain %s", sourceIP, fileName, domain)
 		return
 	}
 
@@ -182,7 +192,7 @@ func downloadCertHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Use http.ServeFile for atomic serving
 	http.ServeFile(w, r, filePath)
-	syslogger.Printf("File served: %s for domain %s via client %s", fileName, domain, r.RemoteAddr)
+	syslogger.Printf("File served: %s for domain %s via client %s", fileName, domain, sourceIP)
 }
 
 // main configures mTLS and starts the server.
@@ -205,16 +215,17 @@ func main() {
 	}
 
 	myMux := http.NewServeMux()
-	myMux.HandleFunc("/", mySecureHandler)
+	// myMux.HandleFunc("/", mySecureHandler)
 	myMux.HandleFunc("/api/check", compareHashesHandler)
 	myMux.HandleFunc("/download/", downloadCertHandler) // Use /download/<domain>/<filename>
+
 	server := &http.Server{
 		Addr:      ":" + Port,
 		Handler:   myMux,
 		TLSConfig: tlsConfig,
 	}
 
-	syslogger.Printf("Server starting on port %s with mTLS enforced...", Port)
+	syslogger.Printf("Server starting %s on port %s with mTLS enforced...", Version, Port)
 
 	// Start the TLS server
 	err = server.ListenAndServeTLS(TLSCertFile, TLSKeyFile)
@@ -223,43 +234,36 @@ func main() {
 	}
 }
 
-// mySecureHandler est un handler qui nécessite une connexion TLS mutuelle.
-func mySecureHandler(w http.ResponseWriter, r *http.Request) {
-	// Vérification essentielle : r.TLS sera nil si la connexion n'est pas TLS (HTTPS)
+// secureHandler is a handler that requires a mutual TLS connection.
+func getCN(w http.ResponseWriter, r *http.Request) string {
+	// Essential check: r.TLS will be nil if the connection is not TLS (HTTPS)
 	if r.TLS == nil {
-		http.Error(w, "Connexion non-TLS détectée.", http.StatusBadRequest)
-		return
+		http.Error(w, "Non-TLS connection detected.", http.StatusBadRequest)
+		return ""
 	}
 
-	// r.TLS.PeerCertificates est une tranche de certificats.
-	// Le premier élément (index 0) est le certificat du client final.
+	// r.TLS.PeerCertificates is a slice of certificates.
+	// The first element (index 0) is the end client's certificate.
 	certs := r.TLS.PeerCertificates
 
 	if len(certs) == 0 {
-		// Ce cas ne devrait théoriquement pas se produire avec ClientAuth: RequireAndVerifyClientCert
-		// car la poignée de main TLS échouerait avant d'atteindre le handler.
-		syslogger.Printf("Erreur: Aucun certificat client trouvé.")
-		http.Error(w, "Certificat client manquant.", http.StatusUnauthorized)
-		return
+		// This case should theoretically not happen with ClientAuth: RequireAndVerifyClientCert
+		// because the TLS handshake would fail before reaching the handler.
+		syslogger.Printf("Error: No client certificate found.")
+		http.Error(w, "Missing client certificate.", http.StatusUnauthorized)
+		return ""
 	}
 
-	// 1. EXTRACTION DU CERTIFICAT CLIENT
+	// 1. EXTRACT CLIENT CERTIFICATE
 	clientCert := certs[0]
 
-	// 2. EXTRACTION DES INFORMATIONS DU CERTIFICAT
-	// Nom Commun (Common Name - CN)
+	// 2. EXTRACT CERTIFICATE INFORMATION
+	// Common Name (CN)
 	commonName := clientCert.Subject.CommonName
 
-	// Sujets Alternatifs (Subject Alternative Name - SANs)
-	// Souvent utilisé à la place du CN, surtout pour les machines.
-	dnsNames := clientCert.DNSNames
+	// Subject Alternative Names (SANs)
+	// Often used instead of CN, especially for machines.
+	// dnsNames := clientCert.DNSNames
 
-	// 3. LOGGING
-	syslogger.Printf("CONNEXION mTLS | CN: %s | SANs: %v | Source IP: %s",
-		commonName,
-		dnsNames,
-		r.RemoteAddr,
-	)
-
-	fmt.Fprintf(w, "Authentification mTLS réussie. Bienvenue, %s!", commonName)
+	return commonName
 }
