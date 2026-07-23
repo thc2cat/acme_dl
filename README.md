@@ -36,8 +36,10 @@ This project provides a robust and secure system for centralized management of C
 
 ### Server Deployment
 
-1. Place the mTLS certificates in the `tls/` folder:
+1. Create and Install the mTLS certificates in the `tls/` folder:
     - `server.crt`, `server.key`, `ca.crt`
+    READ docs/PKI for example
+
 2. Build the server:
 
     ```sh
@@ -46,42 +48,82 @@ This project provides a robust and secure system for centralized management of C
     ```
 
 3. Configure the systemd service with [server/acme_dl_server.service](server/acme_dl_server.service).
+
 4. Check that the server is running:
 
     ```sh
     # ps -auxww | grep acme_dl_server
     ```
 
-    The server listens on port `8443` (modifiable in the code).
+    The server listens on port `8443` ( set static in main.go server code).
 
 ### Client Deployment
 
-1. Place the mTLS certificates in the `tls/` folder:
-    - `client.crt`, `client.key`, `ca.crt`
-2. Build the client:
+1. Build the client:
 
     ```sh
     cd client
     go build -o acme_dl_client client.go
     ```
 
-3. Set up a weekly cron job:
+2. Place the mTLS certificates in the `tls/` folder:
+    - `client.crt`, `client.key`, `ca.crt`
+
+    You can read docs/PKI.md for how you can create certificates for mTLS
+
+```shell
+<client>:/local/acme_dl# tree -p
+[drwxr-xr-x]  .
+├── [-rwxr-x---]  acme_dl_client
+├── [-rw-r--r--]  Makefile
+└── [drwxr-xr-x]  tls
+    ├── [-rw-r-----]  ca.crt
+    ├── [-rw-------]  client.crt
+    └── [-rw-------]  client.key
+```
+
+1. copy Makefile from dist/Makefile and configure for your needs
+
+Edit CERTS if you want a list, COMMANDS for restarting services
+
+```Makefile
+   # Liste des certificats
+CERTS := $(shell hostname -f)
+
+# Chemins
+CLIENT_PATH := ./acme_dl_client
+LIVE_PATH := /etc/letsencrypt/live
+COMMANDS := systemctl restart httpd
+# COMMANDS := echo "Restart ssl service"
+
+.PHONY: all
+all: $(foreach cert,$(CERTS),update-$(cert))
+
+# La règle utilise le timestamp de fullchain.pem pour détecter le changement
+update-%:
+ @CERT_FILE=$(LIVE_PATH)/$*/fullchain.pem; \
+        BEFORE=$$(stat -c %Y $$CERT_FILE 2>/dev/null || echo 0); \
+        $(CLIENT_PATH) $*; \
+        AFTER=$$(stat -c %Y $$CERT_FILE 2>/dev/null || echo 0); \
+        if [ $$AFTER -gt $$BEFORE ]; then \
+                echo "Changement détecté pour $* (nouveau certificat)."; \
+                $(COMMANDS); \
+        fi
+```
+
+1. Set up a weekly cron job:
 
     ```sh
-    0 3 * * 0 /path/to/acme_dl_client example.com
+    0 3 * * 0 make -f ..../Makefile
     ```
-
-    Replace `example.com` with the domain name to update.
-
-## Usage
 
 ### Download Client
 
 ```sh
-./acme_dl_client <domain>
+./acme_dl_client <example.com>
 ```
 
-- `<domain>`: Name of the folder in `/etc/letsencrypt/live/` (e.g., `example.com`).
+- Certificates `<domain>`: lives in the folder in `/etc/letsencrypt/live/<domain>` (e.g., `example.com`).
 
 ### Server exposing certificates
 
@@ -93,8 +135,15 @@ The server starts and exposes the following endpoints:
 ## Security
 
 - **Authentication**: mTLS is required for all endpoints.
-- **No web interface listing domains**.
+- **No web interface listing domains**. You can filter hosts accessing your certs
 - **Certificate renewal**: Managed by Certbot via cron or external script, not included in the Golang server.
+- No needs for Certbot on each server and CLI secret dissemination
+- central storing of certificats ( useful for batch renewal )
+- Automating transfer and service restarts
+
+## TODO
+
+- client restrictions on server ( self(default), list, any )
 
 ## Logging
 
