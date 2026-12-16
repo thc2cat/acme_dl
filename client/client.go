@@ -1,4 +1,11 @@
 // client.go
+//
+// Version: v0.26
+// Changelog:
+// - v0.26 : Embarquement du certificat CA (tls/ca.crt) directement dans le binaire et correction du Printf de log.
+// - v0.25 : Embarquement des certificats client (client.crt et client.key) et vérification de leur validité au démarrage.
+// - v0.24 (2026-06-07) : Ajout de l'option -debug pour rediriger les logs vers la sortie d'erreur standard (os.Stderr).
+
 package main
 
 import (
@@ -6,28 +13,41 @@ import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/pem"
+	"flag"
 	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 )
+
+//go:embed client.crt
+var clientCertPEM []byte
+
+//go:embed client.key
+var clientKeyPEM []byte
+
+//go:embed ca.crt
+var caCertPEM []byte
 
 const (
 	CertbotBaseDir = "/etc/letsencrypt/live"
-	TLSCertFile    = "tls/client.crt"
-	TLSKeyFile     = "tls/client.key"
-	TLSCaFile      = "tls/ca.crt"
 
 	// **MUST BE CHANGED**
 	// ServerURL = "https://cert-server.example.com:8443"
 	ServerURL = "https://acme-dl.si.uvsq.fr:8443"
+
+	AppVersion = "v0.26"
 )
 
 var syslogger *log.Logger
+var debugMode bool
 
 // CertificateHashes represents the SHA256 hashes of the three certificate files.
 type CertificateHashes struct {
@@ -43,14 +63,33 @@ type ServerResponse struct {
 	ServerHashes   *CertificateHashes `json:"server_hashes,omitempty"`
 }
 
-func init() {
-	var err error
-	// Setup Syslog logging with daemon facility and info priority
-	syslogger, err = initSyslog()
-	if err != nil {
-		log.Fatalf("Failed to initialize syslog: %v", err)
+// checkCertificateExpiration vérifie la date d'expiration du certificat client embarqué.
+func checkCertificateExpiration() {
+	block, _ := pem.Decode(clientCertPEM)
+	if block == nil {
+		fmt.Fprintln(os.Stderr, "Erreur : impossible de décoder le certificat client PEM embarqué.")
+		os.Exit(1)
 	}
-	syslogger.Print("Client initialized.")
+
+	cert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Erreur : impossible d'analyser le certificat client : %v\n", err)
+		os.Exit(1)
+	}
+
+	now := time.Now()
+
+	// Si le certificat est expiré
+	if now.After(cert.NotAfter) {
+		fmt.Println("Le certificat client a expiré. Le client doit être mis à jour.")
+		os.Exit(1)
+	}
+
+	// Si il reste moins d'un mois avant expiration
+	oneMonthBefore := now.AddDate(0, 1, 0)
+	if cert.NotAfter.Before(oneMonthBefore) {
+		fmt.Printf("AVERTISSEMENT : Le certificat client expire bientôt (le %s).\n", cert.NotAfter.Format("02/01/2006 15:04:05"))
+	}
 }
 
 // calculateFileHash reads a file and returns its SHA256 hash as a hex string.
@@ -103,28 +142,23 @@ func getLocalCertbotHashes(domain string) (*CertificateHashes, error) {
 	}, nil
 }
 
-// getTLSClient creates an HTTP client configured for mTLS.
+// getTLSClient creates an HTTP client configured for mTLS using embedded cert, key, and CA.
 func getTLSClient() (*http.Client, error) {
-	// Load client cert and key
-	cert, err := tls.LoadX509KeyPair(TLSCertFile, TLSKeyFile)
+	// Load client cert and key from embedded variables
+	cert, err := tls.X509KeyPair(clientCertPEM, clientKeyPEM)
 	if err != nil {
-		return nil, fmt.Errorf("failed to load client key pair: %w", err)
+		return nil, fmt.Errorf("failed to load embedded client key pair: %w", err)
 	}
 
-	// Load CA cert
+	// Load CA cert from embedded variable
 	caCertPool := x509.NewCertPool()
-	// replace with ioutil.ReadFile for Go versions < 1.16
-	caCert, err := os.ReadFile(TLSCaFile)
-	if err != nil {
-		return nil, fmt.Errorf("failed to read CA file: %w", err)
-	}
-	if !caCertPool.AppendCertsFromPEM(caCert) {
-		return nil, fmt.Errorf("failed to append CA cert")
+	if !caCertPool.AppendCertsFromPEM(caCertPEM) {
+		return nil, fmt.Errorf("failed to append embedded CA cert")
 	}
 
 	tlsConfig := &tls.Config{
 		Certificates: []tls.Certificate{cert},
-		RootCAs:      caCertPool, // Trust the server's certificate signed by this CA
+		RootCAs:      caCertPool,
 		MinVersion:   tls.VersionTLS12,
 	}
 
@@ -146,7 +180,6 @@ func downloadAndSaveFile(client *http.Client, domain, fileName, localPath string
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		// replace with ioutil.ReadAll for Go versions < 1.16
 		bodyBytes, _ := io.ReadAll(resp.Body)
 		return fmt.Errorf("failed to download %s, server returned status %d: %s", fileName, resp.StatusCode, string(bodyBytes))
 	}
@@ -180,12 +213,37 @@ func downloadAndSaveFile(client *http.Client, domain, fileName, localPath string
 }
 
 func main() {
-	var ErrorCount int
+	// Définition de l'option -debug
+	flag.BoolVar(&debugMode, "debug", false, "Envoyer les logs vers la sortie d'erreur standard au lieu de syslog")
+	flag.Parse()
 
-	if len(os.Args) != 2 {
-		syslogger.Fatalf("Client error: Usage: %s <domain_name>", os.Args[0])
+	// Vérification de la date d'expiration du certificat embarqué au lancement
+	checkCertificateExpiration()
+
+	// Récupérer les arguments positionnels restants (le nom de domaine)
+	args := flag.Args()
+	if len(args) != 1 {
+		fmt.Fprintf(os.Stderr, "Usage: %s [-debug] <domain_name>\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "Version: %s\n", AppVersion)
+		flag.PrintDefaults()
+		os.Exit(1)
 	}
-	domain := os.Args[1]
+	domain := args[0]
+
+	// Initialisation du logger en fonction du mode debug
+	var err error
+	if debugMode {
+		syslogger = log.New(os.Stderr, "[DEBUG] ", log.LstdFlags|log.Lshortfile)
+	} else {
+		syslogger, err = initSyslog()
+		if err != nil {
+			log.Fatalf("Failed to initialize syslog: %v", err)
+		}
+	}
+
+	syslogger.Printf("Client initialized (Version: %s)", AppVersion)
+
+	var ErrorCount int
 
 	// 1. Calculate local hashes
 	localHashes, err := getLocalCertbotHashes(domain)
@@ -214,7 +272,6 @@ func main() {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		// replace with ioutil.ReadAll for Go versions < 1.16
 		bodyBytes, _ := io.ReadAll(resp.Body)
 		syslogger.Fatalf("Client error: Server returned non-OK status %d: %s", resp.StatusCode, string(bodyBytes))
 	}
@@ -238,10 +295,8 @@ func main() {
 		for _, fileName := range certFiles {
 			localFilePath := filepath.Join(domainPath, fileName)
 			if err := downloadAndSaveFile(client, domain, fileName, localFilePath); err != nil {
-				// Log the error and stop the update process for this domain
 				syslogger.Fatalf("Client error: Failed to download and save %s: %v", fileName, err)
 				ErrorCount++
-
 			}
 		}
 
@@ -250,6 +305,6 @@ func main() {
 		syslogger.Printf("Skipping update for %s. Certificates are current.", domain)
 	}
 	if ErrorCount > 0 {
-		fmt.Printf("Completed with %d errors. Check syslog for details.\n", ErrorCount)
+		fmt.Printf("Completed with %d errors. Check logs for details.\n", ErrorCount)
 	}
 }

@@ -1,6 +1,3 @@
-
-## PKI.md
-
 # Création d'une PKI Privée avec OpenSSL sous Linux 🛠️
 
 Ce guide détaille la mise en place d'une Infrastructure à Clé Publique (PKI) privée en utilisant l'outil **OpenSSL** sous un environnement Linux. Il couvre la création d'une Autorité de Certification (CA), d'un certificat serveur avec **Subject Alternative Name (SAN)**, et d'un certificat client pour l'**Authentification Mutuelle TLS**.

@@ -1,15 +1,27 @@
 // server.go
+//
+// CHANGELOG :
+// - v0.26 : Incrémentation du numéro de version à v0.26.
+// - v0.25 : Utilisation directe de directives //go:embed sur des variables []byte pour les certificats,
+//           supprimant le besoin d'un embed.FS et de .ReadFile().
+// - v0.24 : Intégration des fichiers de certificats et de la clé (server.crt, server.key, ca.crt)
+//           directement dans le binaire via "embed" (embed.FS) et configuration d'un listener TLS personnalisé.
+// - v0.23 : Version initiale avec lecture des certificats sur le disque et mTLS.
+//
+
 package main
 
 import (
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
+	_ "embed" // Import blank pour l'utilisation de go:embed
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -18,13 +30,19 @@ import (
 
 const (
 	CertbotBaseDir = "/etc/letsencrypt/live"
-	TLSCertFile    = "tls/server.crt"
-	TLSKeyFile     = "tls/server.key"
-	TLSCaFile      = "tls/ca.crt"
 	Port           = "8443"
 
-	Version = "acmd_dl_server v0.23"
+	Version = "acmd_dl_server v0.26"
 )
+
+//go:embed server.crt
+var serverCrtPEM []byte
+
+//go:embed server.key
+var serverKeyPEM []byte
+
+//go:embed ca.crt
+var caCrtPEM []byte
 
 var syslogger *log.Logger
 
@@ -138,10 +156,7 @@ func compareHashesHandler(w http.ResponseWriter, r *http.Request) {
 	updateRequired := false
 	message := "Certificates are up to date."
 
-	// Note: r.RemoteAddr includes port, so we may want to strip that if only IP is needed.
-	// For logging purposes, we can keep it as is.
 	sourceIP := strings.Split(r.RemoteAddr, ":")[0]
-	// 3. LOGGING
 
 	if clientData.ClientHashes.FullchainHash != serverHashes.FullchainHash ||
 		clientData.ClientHashes.PrivkeyHash != serverHashes.PrivkeyHash ||
@@ -158,7 +173,6 @@ func compareHashesHandler(w http.ResponseWriter, r *http.Request) {
 		Message:        message,
 	}
 
-	// If update is required, provide the server hashes (optional, but useful for client verification/logging)
 	if updateRequired {
 		response.ServerHashes = serverHashes
 	}
@@ -181,7 +195,6 @@ func downloadCertHandler(w http.ResponseWriter, r *http.Request) {
 
 	sourceIP := strings.Split(r.RemoteAddr, ":")[0]
 
-	// Basic validation of filename
 	if fileName != "fullchain.pem" && fileName != "privkey.pem" && fileName != "chain.pem" {
 		http.Error(w, "Invalid file requested", http.StatusBadRequest)
 		syslogger.Printf("Client error for %s : Invalid file name requested: %s for domain %s", sourceIP, fileName, domain)
@@ -190,34 +203,35 @@ func downloadCertHandler(w http.ResponseWriter, r *http.Request) {
 
 	filePath := filepath.Join(getDomainPath(domain), fileName)
 
-	// Use http.ServeFile for atomic serving
 	http.ServeFile(w, r, filePath)
 	syslogger.Printf("File served: %s for domain %s via client %s", fileName, domain, sourceIP)
 }
 
-// main configures mTLS and starts the server.
+// main configures mTLS and starts the server using embedded certificates.
 func main() {
-	// 1. Load CA to verify client certificates (mTLS)
-	caCertPool := x509.NewCertPool()
-	caCert, err := os.ReadFile(TLSCaFile)
+	// 1. Load the server key pair directly from embedded []byte variables
+	cert, err := tls.X509KeyPair(serverCrtPEM, serverKeyPEM)
 	if err != nil {
-		syslogger.Fatalf("Server error: Failed to read CA file: %v", err)
+		syslogger.Fatalf("Server error: Failed to load embedded X509 key pair: %v", err)
 	}
-	if !caCertPool.AppendCertsFromPEM(caCert) {
+
+	// 2. Load CA to verify client certificates (mTLS) directly from embedded []byte variable
+	caCertPool := x509.NewCertPool()
+	if !caCertPool.AppendCertsFromPEM(caCrtPEM) {
 		syslogger.Fatalf("Server error: Failed to append CA cert")
 	}
 
-	// 2. Configure TLS with ClientAuth
+	// 3. Configure TLS with ClientAuth
 	tlsConfig := &tls.Config{
-		ClientAuth: tls.RequireAndVerifyClientCert, // Enforce mTLS
-		ClientCAs:  caCertPool,
-		MinVersion: tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+		ClientAuth:   tls.RequireAndVerifyClientCert, // Enforce mTLS
+		ClientCAs:    caCertPool,
+		MinVersion:   tls.VersionTLS12,
 	}
 
 	myMux := http.NewServeMux()
-	// myMux.HandleFunc("/", mySecureHandler)
 	myMux.HandleFunc("/api/check", compareHashesHandler)
-	myMux.HandleFunc("/download/", downloadCertHandler) // Use /download/<domain>/<filename>
+	myMux.HandleFunc("/download/", downloadCertHandler)
 
 	server := &http.Server{
 		Addr:      ":" + Port,
@@ -225,45 +239,41 @@ func main() {
 		TLSConfig: tlsConfig,
 	}
 
-	syslogger.Printf("Server starting %s on port %s with mTLS enforced...", Version, Port)
+	syslogger.Printf("Server starting %s on port %s with mTLS enforced (embedded certs)...", Version, Port)
 
-	// Start the TLS server
-	err = server.ListenAndServeTLS(TLSCertFile, TLSKeyFile)
+	// 4. Create TCP listener and wrap it with TLS
+	listener, err := net.Listen("tcp", server.Addr)
 	if err != nil {
-		syslogger.Fatalf("Server error: ListenAndServeTLS failed: %v", err)
+		syslogger.Fatalf("Server error: net.Listen failed: %v", err)
+	}
+	defer listener.Close()
+
+	tlsListener := tls.NewListener(listener, server.TLSConfig)
+
+	// 5. Start the server using server.Serve
+	err = server.Serve(tlsListener)
+	if err != nil {
+		syslogger.Fatalf("Server error: server.Serve failed: %v", err)
 	}
 }
 
-// secureHandler is a handler that requires a mutual TLS connection.
+// getCN extracts the Common Name from the client certificate.
 func getCN(w http.ResponseWriter, r *http.Request) string {
-	// Essential check: r.TLS will be nil if the connection is not TLS (HTTPS)
 	if r.TLS == nil {
 		http.Error(w, "Non-TLS connection detected.", http.StatusBadRequest)
 		return ""
 	}
 
-	// r.TLS.PeerCertificates is a slice of certificates.
-	// The first element (index 0) is the end client's certificate.
 	certs := r.TLS.PeerCertificates
 
 	if len(certs) == 0 {
-		// This case should theoretically not happen with ClientAuth: RequireAndVerifyClientCert
-		// because the TLS handshake would fail before reaching the handler.
 		syslogger.Printf("Error: No client certificate found.")
 		http.Error(w, "Missing client certificate.", http.StatusUnauthorized)
 		return ""
 	}
 
-	// 1. EXTRACT CLIENT CERTIFICATE
 	clientCert := certs[0]
-
-	// 2. EXTRACT CERTIFICATE INFORMATION
-	// Common Name (CN)
 	commonName := clientCert.Subject.CommonName
-
-	// Subject Alternative Names (SANs)
-	// Often used instead of CN, especially for machines.
-	// dnsNames := clientCert.DNSNames
 
 	return commonName
 }
