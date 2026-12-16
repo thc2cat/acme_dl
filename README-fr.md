@@ -36,8 +36,9 @@ Ce projet fournit un système robuste et sécurisé pour la gestion centralisée
 
 ### Déploiement Serveur
 
-1. Placez les certificats mTLS dans le dossier `tls/` :
+1. Copiez les certificats mTLS dans le dossier sdu serveur :
     - `server.crt`, `server.key`, `ca.crt`
+
 2. Compilez le serveur :
 
     ```sh
@@ -56,8 +57,9 @@ Ce projet fournit un système robuste et sécurisé pour la gestion centralisée
 
 ### Déploiement Client
 
-1. Placez les certificats mTLS dans le dossier `tls/` :
+1. Copiez les certificats mTLS dans le dossier client  :
     - `client.crt`, `client.key`, `ca.crt`
+
 2. Compilez le client :
 
     ```sh

@@ -40,6 +40,8 @@ This project provides a robust and secure system for centralized management of C
     - `server.crt`, `server.key`, `ca.crt`
     READ docs/PKI for example
 
+    Put a copy in the server dir for embedding certs.
+
 2. Build the server:
 
     ```sh
@@ -59,15 +61,15 @@ This project provides a robust and secure system for centralized management of C
 
 ### Client Deployment
 
-1. Build the client:
+1. Copy the mTLS certificates in the client folder:
+    - `client.crt`, `client.key`, `ca.crt`
+
+2. Build the client:
 
     ```sh
     cd client
     go build -o acme_dl_client client.go
     ```
-
-2. Place the mTLS certificates in the `tls/` folder:
-    - `client.crt`, `client.key`, `ca.crt`
 
     You can read docs/PKI.md for how you can create certificates for mTLS
 
